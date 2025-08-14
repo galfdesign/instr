@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import step1InstructionImg from "./12.png";
 
 /**
  * Plan‑Montage MVP (Radiators) — Pure React (no TypeScript)
@@ -15,7 +16,8 @@ const PHASE_TITLES = {
   pressure: "Опрессовка",
 };
 
-const RATE_RUB_PER_NH = 800; // ₽ per norm-hour
+let RATE_RUB_PER_NH = 800; // ₽/ч для монтажника (может быть переопределён)
+let RATE_RUB_PER_NH_CUSTOMER = 1500; // ₽/ч для заказчика (может быть переопределён)
 
 // Panel radiators catalog (brands and typical sizes)
 const PANEL_CATALOG = {
@@ -42,9 +44,9 @@ const UI_TITLES = {
 const ROUTE_TITLES = { floor: 'по полу', chase: 'в штробе', ceiling: 'по потолку', wall: 'по стене' };
 const ROUTE_OPTIONS = ['floor', 'chase', 'ceiling', 'wall'];
 // Нормативы по трассе (на 1 метр, в нормо‑часах) и доп. операции
-const ROUTE_PER_M_H = { floor: 0.05, wall: 0.06, ceiling: 0.08, chase: 0.10 };
-const ANGLED_EXTRA_H = 0.10; // доп. время на угловое подключение
-const CHASE_POCKET_H = 0.20; // штроба/карман под изгиб
+let ROUTE_PER_M_H = { floor: 0.05, wall: 0.06, ceiling: 0.08, chase: 0.10 };
+let ANGLED_EXTRA_H = 0.10; // доп. время на угловое подключение (может быть переопределён)
+let CHASE_POCKET_H = 0.20; // штроба/карман под изгиб (может быть переопределён)
 
 // ---------------- Rules / Checklists / Norms ----------------
 const RULES = {
@@ -152,6 +154,115 @@ const download = (filename, text) => {
   a.click();
   URL.revokeObjectURL(url);
 };
+
+const downloadText = (filename, mimeType, content) => {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+};
+
+// ---------------- Remote config (Google Sheets) ----------------
+const SHEET_ID = '1tIe22dcLZXxTzT8dGmWs9A6DTx-eONxwscpyHhZPfpQ';
+const SHEET_NAME = 'config'; // ожидается лист с колонками: key, value
+
+async function fetchGoogleSheetKeyValues(sheetId, sheetName) {
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(sheetName)}`;
+    const res = await fetch(url, { mode: 'cors' });
+    const text = await res.text();
+    const start = text.indexOf('setResponse(');
+    const end = text.lastIndexOf(')');
+    if (start === -1 || end === -1) throw new Error('GViz JSON not found');
+    const json = JSON.parse(text.slice(start + 'setResponse('.length, end));
+    const rows = json.table?.rows || [];
+    const out = {};
+    for (const r of rows) {
+      const k = r.c?.[0]?.v;
+      const v = r.c?.[1]?.v;
+      if (!k) continue;
+      out[String(k).trim()] = v;
+    }
+    return out;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function fetchGoogleSheetRows(sheetId, sheetName) {
+  try {
+    const url = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(sheetName)}`;
+    const res = await fetch(url, { mode: 'cors' });
+    const text = await res.text();
+    const start = text.indexOf('setResponse(');
+    const end = text.lastIndexOf(')');
+    if (start === -1 || end === -1) throw new Error('GViz JSON not found');
+    const json = JSON.parse(text.slice(start + 'setResponse('.length, end));
+    const rows = json.table?.rows || [];
+    return rows.map(r => (r.c || []).map(c => (c ? c.v : null)));
+  } catch {
+    return null;
+  }
+}
+
+function toNumberMaybe(v) {
+  if (v === null || v === undefined) return undefined;
+  const num = Number(v);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+async function applyRemoteConfig() {
+  const kv = await fetchGoogleSheetKeyValues(SHEET_ID, SHEET_NAME);
+  if (!kv) return;
+  // Тариф
+  if (toNumberMaybe(kv['rate_rub_per_nh']) !== undefined) RATE_RUB_PER_NH = Number(kv['rate_rub_per_nh']);
+  // Базовые часы
+  for (const key of ['logistics','marking','mount','connect','pressure']) {
+    const v = toNumberMaybe(kv[`base_hours.${key}`]);
+    if (v !== undefined) RULES.norms.base_hours[key] = v;
+  }
+  // Коэффициенты стен
+  for (const wall of ['concrete','aerated_concrete','gkl','brick']) {
+    const v = toNumberMaybe(kv[`coeff.wall.${wall}`]);
+    if (v !== undefined) RULES.norms.coeffs.wall[wall] = v;
+  }
+  // Прочие коэффициенты/надбавки
+  const long = toNumberMaybe(kv['coeff.long_radiator']);
+  if (long !== undefined) RULES.norms.coeffs.long_radiator = long;
+  const noLift = toNumberMaybe(kv['coeff.floor_no_elevator_add_per_floor']);
+  if (noLift !== undefined) RULES.norms.coeffs.floor_no_elevator_add_per_floor = noLift;
+  // Трасса на метр
+  for (const route of ['floor','wall','ceiling','chase']) {
+    const v = toNumberMaybe(kv[`route_per_m_h.${route}`]);
+    if (v !== undefined) ROUTE_PER_M_H[route] = v;
+  }
+  // Доп. операции
+  const angled = toNumberMaybe(kv['angled_extra_h']);
+  if (angled !== undefined) ANGLED_EXTRA_H = angled;
+  const chase = toNumberMaybe(kv['chase_pocket_h']);
+  if (chase !== undefined) CHASE_POCKET_H = chase;
+
+  // Попытаться получить ставки из листа normy_radiatory
+  const rows = await fetchGoogleSheetRows(SHEET_ID, 'normy_radiatory');
+  if (Array.isArray(rows)) {
+    for (const r of rows) {
+      const name = String(r[0] ?? '').toLowerCase();
+      const raw = String(r[1] ?? '');
+      const match = raw.replace(/\s+/g, ' ').match(/([0-9]+(?:[\.,][0-9]+)?)/);
+      if (!match) continue;
+      const value = Number(match[1].replace(',', '.'));
+      if (name.includes('стоимость часа') && name.includes('монтаж')) {
+        if (Number.isFinite(value)) RATE_RUB_PER_NH = value;
+      }
+      if (name.includes('стоимость часа') && name.includes('заказ')) {
+        if (Number.isFinite(value)) RATE_RUB_PER_NH_CUSTOMER = value;
+      }
+    }
+  }
+}
 
 // ---------------- Storage ----------------
 const STORAGE_KEY = "plan-montage-project";
@@ -298,7 +409,12 @@ export default function App() {
     count: 1,
   });
 
+  const [costsExpanded, setCostsExpanded] = useState(false);
+  const [step1InstructionOpen, setStep1InstructionOpen] = useState(false);
+  const [planDownloadOpen, setPlanDownloadOpen] = useState(false);
+
   useEffect(() => saveProject(project), [project]);
+  useEffect(() => { applyRemoteConfig(); }, []);
 
   const activeRoom = useMemo(() => project.rooms.find((r) => r.id === activeRoomId) || null, [project, activeRoomId]);
   const activeRad = useMemo(() => (activeRoom ? activeRoom.radiators.find((r) => r.id === activeRadId) || null : null), [activeRoom, activeRadId]);
@@ -525,6 +641,172 @@ export default function App() {
     setActiveRadId(null);
   }
 
+  async function downloadCustomerExcel() {
+    try {
+      const xlsx = await import('xlsx');
+      const header = ['Радиатор', 'Логистика', 'Разметка', 'Навес', 'Трасса', 'Подключение', 'Итого, ч', 'Сумма, ₽'];
+      const body = allRadiators.map((rad) => {
+        const h = computePlannedHours(rad, project);
+        const sum = h.logistics + h.marking + h.mount + h.piping + h.hookup;
+        const cost = Math.round(sum * RATE_RUB_PER_NH_CUSTOMER);
+        return [rad.label, h.logistics, h.marking, h.mount, h.piping, h.hookup, sum, cost];
+      });
+      const totals = allRadiators.reduce((acc, rad) => {
+        const h = computePlannedHours(rad, project);
+        acc.logistics += h.logistics; acc.marking += h.marking; acc.mount += h.mount; acc.piping += h.piping; acc.hookup += h.hookup; return acc;
+      }, { logistics: 0, marking: 0, mount: 0, piping: 0, hookup: 0 });
+      const sum = totals.logistics + totals.marking + totals.mount + totals.piping + totals.hookup;
+      const cost = Math.round(sum * RATE_RUB_PER_NH_CUSTOMER);
+      const footer = ['Итого', totals.logistics, totals.marking, totals.mount, totals.piping, totals.hookup, sum, cost];
+
+      const aoa = [header, ...body.map(r => [r[0], ...r.slice(1, 7).map(v => Number(v.toFixed ? v.toFixed(2) : v)), r[7]]), footer.map(v => (typeof v === 'number' ? Number(v.toFixed ? v.toFixed(2) : v) : v))];
+      const wb = xlsx.utils.book_new();
+      const ws = xlsx.utils.aoa_to_sheet(aoa);
+      xlsx.utils.book_append_sheet(wb, ws, 'Расчёт');
+      const filename = `${project.name || 'project'}_customer.xlsx`;
+      xlsx.writeFile(wb, filename);
+    } catch (e) {
+      alert('Не удалось сформировать Excel.');
+    }
+  }
+
+  async function downloadInstallerExcel() {
+    try {
+      const xlsx = await import('xlsx');
+      const rate = RATE_RUB_PER_NH;
+      const wb = xlsx.utils.book_new();
+      // Заголовки и описание (RU)
+      const title = `План работ — ${project.name || ''}`.trim();
+      const subtitle = `Ставка (монтажник): ${rate.toLocaleString('ru-RU')} ₽/ч • Дата: ${new Date().toLocaleString('ru-RU')}`;
+      const info = `Адрес: ${project.address || '—'} • Этажность: ${project.floors} • Лифт: ${project.has_elevator ? 'есть' : 'нет'}`;
+
+      // Радиаторы + стоимость в одной вкладке (детально)
+      const header = [
+        'Метка', 'Тип', 'Бренд', 'Размер (В×Ш, мм)', 'Стена', 'Штукатурка, мм',
+        'Маршрут', 'Длина, м', 'Нижнее подключение', 'Подключение', 'Секции', 'Длина, мм',
+        'Логистика, ч', 'Разметка, ч', 'Навес, ч', 'Трасса, ч', 'Подключение, ч', 'Итого, ч', 'Сумма, ₽'
+      ];
+      const body = allRadiators.map((rad) => {
+        const h = computePlannedHours(rad, project);
+        const sum = h.logistics + h.marking + h.mount + h.piping + h.hookup;
+        const cost = Math.round(sum * rate);
+        const sizeText = rad.size_height && rad.size_width ? `${rad.size_height}×${rad.size_width}` : '';
+        const typeRu = UI_TITLES.type[rad.type] || rad.type;
+        const wallRu = UI_TITLES.wall[rad.wall] || rad.wall;
+        const routeRu = ROUTE_TITLES[rad.route] || rad.route;
+        const bottomRu = UI_TITLES.bottomConn[rad.bottom_connection] || (rad.bottom_connection || '');
+        const connRu = rad.connection === 'bottom' ? 'нижнее' : (rad.connection || '');
+        return [
+          rad.label,
+          typeRu,
+          (UI_TITLES.brand || {})[rad.brand] || (rad.brand || ''),
+          sizeText,
+          wallRu,
+          Number(rad.plaster_mm || 0),
+          routeRu,
+          Number(rad.route_length_m || 0),
+          bottomRu,
+          connRu,
+          Number(rad.sections || 0),
+          Number(rad.length_mm || 0),
+          Number(h.logistics.toFixed(2)),
+          Number(h.marking.toFixed(2)),
+          Number(h.mount.toFixed(2)),
+          Number(h.piping.toFixed(2)),
+          Number(h.hookup.toFixed(2)),
+          Number(sum.toFixed(2)),
+          cost,
+        ];
+      });
+      const totals = allRadiators.reduce((acc, rad) => {
+        const h = computePlannedHours(rad, project);
+        acc.logistics += h.logistics; acc.marking += h.marking; acc.mount += h.mount; acc.piping += h.piping; acc.hookup += h.hookup; return acc;
+      }, { logistics: 0, marking: 0, mount: 0, piping: 0, hookup: 0 });
+      const sum = totals.logistics + totals.marking + totals.mount + totals.piping + totals.hookup;
+      const cost = Math.round(sum * rate);
+      const footer = ['Итого', '', '', '', '', '', '', '', '', '', '', '', Number(totals.logistics.toFixed(2)), Number(totals.marking.toFixed(2)), Number(totals.mount.toFixed(2)), Number(totals.piping.toFixed(2)), Number(totals.hookup.toFixed(2)), Number(sum.toFixed(2)), cost];
+      // Собираем лист: заголовки + пустая строка + таблица
+      const aoa = [[title], [subtitle], [info], [], header, ...body, footer];
+      const ws = xlsx.utils.aoa_to_sheet(aoa);
+      // Мержи для заголовков на всю ширину таблицы
+      const lastCol = header.length - 1;
+      ws['!merges'] = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: lastCol } },
+        { s: { r: 1, c: 0 }, e: { r: 1, c: lastCol } },
+        { s: { r: 2, c: 0 }, e: { r: 2, c: lastCol } },
+      ];
+      // Ширины колонок
+      ws['!cols'] = [
+        { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 14 }, { wch: 10 }, { wch: 12 },
+        { wch: 14 }, { wch: 10 }, { wch: 16 }, { wch: 12 }, { wch: 8 }, { wch: 10 },
+        { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 14 }, { wch: 10 }, { wch: 12 }
+      ];
+      // Автофильтр по заголовкам
+      ws['!autofilter'] = { ref: xlsx.utils.encode_range({ s: { r: 4, c: 0 }, e: { r: 4, c: header.length - 1 } }) };
+      xlsx.utils.book_append_sheet(wb, ws, 'Радиаторы');
+
+      const filename = `${project.name || 'project'}_installer.xlsx`;
+      xlsx.writeFile(wb, filename);
+    } catch (e) {
+      alert('Не удалось сформировать Excel.');
+    }
+  }
+
+  async function downloadPlanExcel(mode) {
+    try {
+      const xlsx = await import('xlsx');
+      const rate = mode === 'customer' ? RATE_RUB_PER_NH_CUSTOMER : RATE_RUB_PER_NH;
+      const wb = xlsx.utils.book_new();
+
+      // Лист: Объект
+      const projectAoa = [
+        ['Объект', project.name],
+        ['Адрес', project.address || ''],
+        ['Этажность', project.floors],
+        ['Лифт', project.has_elevator ? 'есть' : 'нет'],
+        ['Ставка, ₽/ч', rate],
+        ['Дата', new Date().toLocaleString('ru-RU')],
+      ];
+      xlsx.utils.book_append_sheet(wb, xlsx.utils.aoa_to_sheet(projectAoa), 'Объект');
+
+      // Лист: Радиаторы (детально по времени)
+      const header = ['Радиатор', 'Тип', 'Стена', 'Штукатурка, мм', 'Маршрут', 'Длина, м', 'Логистика', 'Разметка', 'Навес', 'Трасса', 'Подключение', 'Итого, ч', 'Сумма, ₽'];
+      const body = allRadiators.map((rad) => {
+        const h = computePlannedHours(rad, project);
+        const sum = h.logistics + h.marking + h.mount + h.piping + h.hookup;
+        const cost = Math.round(sum * rate);
+        return [
+          rad.label,
+          rad.type,
+          rad.wall,
+          rad.plaster_mm || 0,
+          ROUTE_TITLES[rad.route] || rad.route,
+          Number(rad.route_length_m || 0),
+          Number(h.logistics.toFixed(2)),
+          Number(h.marking.toFixed(2)),
+          Number(h.mount.toFixed(2)),
+          Number(h.piping.toFixed(2)),
+          Number(h.hookup.toFixed(2)),
+          Number(sum.toFixed(2)),
+          cost,
+        ];
+      });
+      const totals = allRadiators.reduce((acc, rad) => {
+        const h = computePlannedHours(rad, project);
+        acc.logistics += h.logistics; acc.marking += h.marking; acc.mount += h.mount; acc.piping += h.piping; acc.hookup += h.hookup; return acc;
+      }, { logistics: 0, marking: 0, mount: 0, piping: 0, hookup: 0 });
+      const sum = totals.logistics + totals.marking + totals.mount + totals.piping + totals.hookup;
+      const cost = Math.round(sum * rate);
+      const footer = ['Итого', '', '', '', '', '', Number(totals.logistics.toFixed(2)), Number(totals.marking.toFixed(2)), Number(totals.mount.toFixed(2)), Number(totals.piping.toFixed(2)), Number(totals.hookup.toFixed(2)), Number(sum.toFixed(2)), cost];
+      const aoa = [header, ...body, footer];
+      xlsx.utils.book_append_sheet(wb, xlsx.utils.aoa_to_sheet(aoa), 'Радиаторы');
+
+      xlsx.writeFile(wb, `${project.name || 'project'}_${mode}.xlsx`);
+    } catch (e) {
+      alert('Не удалось сформировать Excel.');
+    }
+  }
+
   async function generatePDF(room) {
     try {
       const { jsPDF } = await import("jspdf");
@@ -615,8 +897,9 @@ export default function App() {
               <div className="space-y-1 text-sm">
                 {allRadiators.map((rad) => {
                   const h = computePlannedHours(rad, project);
-                    const sum = h.logistics + h.marking + h.mount + h.piping + h.hookup; // без опрессовки
-                  const cost = Math.round(sum * RATE_RUB_PER_NH);
+                  const sum = h.logistics + h.marking + h.mount + h.piping + h.hookup; // без опрессовки
+                  const costInstaller = Math.round(sum * RATE_RUB_PER_NH);
+                  const costCustomer = Math.round(sum * RATE_RUB_PER_NH_CUSTOMER);
                   return (
                     <div key={rad.id} className="flex flex-wrap items-center gap-2">
                       <Chip>{rad.label}</Chip>
@@ -626,7 +909,8 @@ export default function App() {
                       <Chip>навес {h.mount.toFixed(2)}</Chip>
                         <Chip>трасса {h.piping.toFixed(2)}</Chip>
                         <Chip>подключение {h.hookup.toFixed(2)}</Chip>
-                      <Chip className="bg-emerald-100 text-emerald-700">~ {cost.toLocaleString('ru-RU')} ₽</Chip>
+                      <Chip className="bg-emerald-100 text-emerald-700">монтажник ~ {costInstaller.toLocaleString('ru-RU')} ₽</Chip>
+                      <Chip className="bg-blue-100 text-blue-700">заказчик ~ {costCustomer.toLocaleString('ru-RU')} ₽</Chip>
                     </div>
                   );
                 })}
@@ -634,12 +918,144 @@ export default function App() {
                   {(() => {
                     const totals = allRadiators.reduce((acc, rad) => {
                       const h = computePlannedHours(rad, project);
-                        acc.h += h.logistics + h.marking + h.mount + h.piping + h.hookup; // без опрессовки
+                      acc.h += h.logistics + h.marking + h.mount + h.piping + h.hookup; // без опрессовки
                       return acc;
                     }, { h: 0 });
-                    const cost = Math.round(totals.h * RATE_RUB_PER_NH);
-                    return `Сумма по объекту: ${totals.h.toFixed(2)} ч • ~ ${cost.toLocaleString('ru-RU')} ₽`;
+                    const costInstaller = Math.round(totals.h * RATE_RUB_PER_NH);
+                    const costCustomer = Math.round(totals.h * RATE_RUB_PER_NH_CUSTOMER);
+                    return `Сумма по объекту: ${totals.h.toFixed(2)} ч • монтажник ~ ${costInstaller.toLocaleString('ru-RU')} ₽ • заказчик ~ ${costCustomer.toLocaleString('ru-RU')} ₽`;
                   })()}
+                </div>
+                <div className="mt-3">
+                  <button className="text-sm text-blue-600 hover:underline" onClick={() => setCostsExpanded(v => !v)}>
+                    {costsExpanded ? 'Скрыть таблицы стоимости' : 'Показать таблицы стоимости'}
+                  </button>
+                  {costsExpanded && (
+                    <div className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                      <div className="border rounded-lg p-2 bg-white overflow-auto">
+                        <div className="font-medium mb-1">Стоимость для монтажника (₽/ч: {RATE_RUB_PER_NH.toLocaleString('ru-RU')})</div>
+                        <div className="mb-2">
+                          <button className="px-2 py-1 rounded-lg bg-gray-900 text-white text-xs" onClick={downloadInstallerExcel}>Скачать Excel</button>
+                        </div>
+                        <table className="w-full text-left text-xs min-w-[720px]">
+                          <thead>
+                            <tr className="text-gray-600">
+                              <th className="py-1 pr-2">Радиатор</th>
+                              <th className="py-1 pr-2">Логистика</th>
+                              <th className="py-1 pr-2">Разметка</th>
+                              <th className="py-1 pr-2">Навес</th>
+                              <th className="py-1 pr-2">Трасса</th>
+                              <th className="py-1 pr-2">Подключение</th>
+                              <th className="py-1 pr-2">Итого, ч</th>
+                              <th className="py-1">Сумма, ₽</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {allRadiators.map((rad) => {
+                              const h = computePlannedHours(rad, project);
+                              const sum = h.logistics + h.marking + h.mount + h.piping + h.hookup;
+                              const cost = Math.round(sum * RATE_RUB_PER_NH);
+                              return (
+                                <tr key={rad.id}>
+                                  <td className="py-0.5 pr-2">{rad.label}</td>
+                                  <td className="py-0.5 pr-2">{h.logistics.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{h.marking.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{h.mount.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{h.piping.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{h.hookup.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{sum.toFixed(2)}</td>
+                                  <td className="py-0.5">{cost.toLocaleString('ru-RU')}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                          <tfoot>
+                            {(() => {
+                              const totals = allRadiators.reduce((acc, rad) => {
+                                const h = computePlannedHours(rad, project);
+                                acc.logistics += h.logistics; acc.marking += h.marking; acc.mount += h.mount; acc.piping += h.piping; acc.hookup += h.hookup; return acc;
+                              }, { logistics: 0, marking: 0, mount: 0, piping: 0, hookup: 0 });
+                              const sum = totals.logistics + totals.marking + totals.mount + totals.piping + totals.hookup;
+                              const cost = Math.round(sum * RATE_RUB_PER_NH);
+                              return (
+                                <tr className="font-medium border-t">
+                                  <td className="py-1 pr-2">Итого</td>
+                                  <td className="py-1 pr-2">{totals.logistics.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{totals.marking.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{totals.mount.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{totals.piping.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{totals.hookup.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{sum.toFixed(2)}</td>
+                                  <td className="py-1">{cost.toLocaleString('ru-RU')}</td>
+                                </tr>
+                              );
+                            })()}
+                          </tfoot>
+                        </table>
+                      </div>
+                      <div className="border rounded-lg p-2 bg-white overflow-auto">
+                        <div className="font-medium mb-1">Стоимость для заказчика (₽/ч: {RATE_RUB_PER_NH_CUSTOMER.toLocaleString('ru-RU')})</div>
+                        <div className="mb-2">
+                          <button className="px-2 py-1 rounded-lg bg-blue-600 text-white text-xs" onClick={downloadCustomerExcel}>Скачать Excel</button>
+                        </div>
+                        <table className="w-full text-left text-xs min-w-[720px]">
+                          <thead>
+                            <tr className="text-gray-600">
+                              <th className="py-1 pr-2">Радиатор</th>
+                              <th className="py-1 pr-2">Логистика</th>
+                              <th className="py-1 pr-2">Разметка</th>
+                              <th className="py-1 pr-2">Навес</th>
+                              <th className="py-1 pr-2">Трасса</th>
+                              <th className="py-1 pr-2">Подключение</th>
+                              <th className="py-1 pr-2">Итого, ч</th>
+                              <th className="py-1">Сумма, ₽</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {allRadiators.map((rad) => {
+                              const h = computePlannedHours(rad, project);
+                              const sum = h.logistics + h.marking + h.mount + h.piping + h.hookup;
+                              const cost = Math.round(sum * RATE_RUB_PER_NH_CUSTOMER);
+                              return (
+                                <tr key={rad.id}>
+                                  <td className="py-0.5 pr-2">{rad.label}</td>
+                                  <td className="py-0.5 pr-2">{h.logistics.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{h.marking.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{h.mount.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{h.piping.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{h.hookup.toFixed(2)}</td>
+                                  <td className="py-0.5 pr-2">{sum.toFixed(2)}</td>
+                                  <td className="py-0.5">{cost.toLocaleString('ru-RU')}</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                          <tfoot>
+                            {(() => {
+                              const totals = allRadiators.reduce((acc, rad) => {
+                                const h = computePlannedHours(rad, project);
+                                acc.logistics += h.logistics; acc.marking += h.marking; acc.mount += h.mount; acc.piping += h.piping; acc.hookup += h.hookup; return acc;
+                              }, { logistics: 0, marking: 0, mount: 0, piping: 0, hookup: 0 });
+                              const sum = totals.logistics + totals.marking + totals.mount + totals.piping + totals.hookup;
+                              const cost = Math.round(sum * RATE_RUB_PER_NH_CUSTOMER);
+                              return (
+                                <tr className="font-medium border-t">
+                                  <td className="py-1 pr-2">Итого</td>
+                                  <td className="py-1 pr-2">{totals.logistics.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{totals.marking.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{totals.mount.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{totals.piping.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{totals.hookup.toFixed(2)}</td>
+                                  <td className="py-1 pr-2">{sum.toFixed(2)}</td>
+                                  <td className="py-1">{cost.toLocaleString('ru-RU')}</td>
+                                </tr>
+                              );
+                            })()}
+                          </tfoot>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -698,8 +1114,7 @@ export default function App() {
               >
                 <div className="mb-2 text-sm">
                   <div className="flex items-center gap-2 mb-2">
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📹 Видео</a>
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📄 Инструкция</a>
+                    <button className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" onClick={() => setStep1InstructionOpen(true)}>📄 Инструкция</button>
                   </div>
                   <div className="mt-2 font-medium">Действия:</div>
                   <ol className="list-decimal ml-5 space-y-1">
@@ -752,8 +1167,7 @@ export default function App() {
               >
                 <div className="mb-2 text-sm">
                   <div className="flex items-center gap-2 mb-2">
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📹 Видео</a>
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📄 Инструкция</a>
+                    <button className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" onClick={() => setStep1InstructionOpen(true)}>📄 Инструкция</button>
                   </div>
                   <div className="mb-2">Цель: для каждого радиатора подготовить и накрутить арматуру/комплектующие согласно спецификации.</div>
                   <div className="font-medium">Действия:</div>
@@ -810,8 +1224,7 @@ export default function App() {
               >
                 <div className="mb-2 text-sm">
                   <div className="flex items-center gap-2 mb-2">
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📹 Видео</a>
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📄 Инструкция</a>
+                    <button className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" onClick={() => setStep1InstructionOpen(true)}>📄 Инструкция</button>
                   </div>
                   <div className="font-medium mb-1">Инструкция</div>
                   {allRadiators.length === 0 ? (
@@ -901,8 +1314,7 @@ export default function App() {
               >
                 <div className="mb-2 text-sm">
                   <div className="flex items-center gap-2 mb-2">
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📹 Видео</a>
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📄 Инструкция</a>
+                    <button className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" onClick={() => setStep1InstructionOpen(true)}>📄 Инструкция</button>
                   </div>
                   <div className="mt-2 text-xs text-red-600">Норма времени: {RULES.norms.base_hours.mount.toFixed(2)} ч/шт • Инструменты: {RULES.instructions.tools.mount.join(', ')}</div>
                 </div>
@@ -931,10 +1343,105 @@ export default function App() {
               >
                 <div className="mb-2 text-sm">
                   <div className="flex items-center gap-2 mb-2">
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📹 Видео</a>
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📄 Инструкция</a>
+                    <button className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" onClick={() => setStep1InstructionOpen(true)}>📄 Инструкция</button>
                   </div>
-                  <div>Проверьте шаг и тип крепежа в зависимости от маршрута.</div>
+                  <div className="font-medium mb-1">Инструкция (общие правила)</div>
+                  <ol className="list-decimal ml-5 space-y-1">
+                    <li>Нарежьте трубу длиной, указанной в проекте: для каждого радиатора ниже показано «2 шт × L м» (в карточке указана общая длина).</li>
+                    <li>Концы труб перед натяжкой теплоизоляции защитить клейкой лентой или колпачками. Оденьте на трубы теплоизоляцию по всей длине: красную — для подачи, синюю — для обратки. Трубки теплоизоляции должны быть без натяжки, чтобы материал не сжимал трубу и не терял теплоизоляционные свойства. Стыки теплоизоляции должны быть плотными и проклеенными ПВХ-лентой по периметру.</li>
+                    <li>Прокладку магистралей необходимо производить по полу и потолку параллельно архитектурным линиям, по стенам — строго горизонтально и вертикально.</li>
+                    <li>
+                      <div className="font-medium">Правила монтажа:</div>
+                      <div className="mt-1 font-medium">Выбор крепежа</div>
+                      <ul className="list-disc ml-5 space-y-1">
+                        <li>Оцинкованная перфолента шириной 15–20 мм, толщиной 0,8–1 мм — универсальный вариант для фиксации труб в изоляции.</li>
+                        <li>Газовый монтажный пистолет с подходящими гвоздями и шайбами — для быстрого крепления к бетону, стяжке или металлу.</li>
+                        <li>Перфоратор с дюбель-гвоздями или анкерами — для крепления в бетон, кирпич или газобетон при отсутствии газового пистолета.</li>
+                      </ul>
+                      <div className="mt-1 font-medium">Подготовка и защита теплоизоляции</div>
+                      <ul className="list-disc ml-5 space-y-1">
+                        <li>В местах прижима трубы крепежом обернуть изоляцию тканевой или ПВХ-лентой, шире зоны контакта на 30–50 мм.</li>
+                        <li>Это предотвращает повреждение изоляции от вибраций и температурных расширений.</li>
+                      </ul>
+                      <div className="mt-1 font-medium">Варианты крепления к полу</div>
+                      <ul className="list-disc ml-5 space-y-1">
+                        <li>С перфолентой и перфоратором: концы перфоленты закрепить к полу через дюбель и саморез с шайбой 6×40/60 мм (бетон/стяжка).</li>
+                        <li>С перфолентой и газовым пистолетом: использовать специальные гвозди с шайбой, крепить напрямую в твёрдое основание без предварительного сверления.</li>
+                        <li>При креплении в мягкие основания (газобетон) — применять дюбели для ячеистых бетонов.</li>
+                      </ul>
+                      <div className="mt-1 font-medium">Фиксация трубы</div>
+                      <ul className="list-disc ml-5 space-y-1">
+                        <li>Изогнуть перфоленту в дугу по диаметру трубы с изоляцией.</li>
+                        <li>Установить поверх защитной ленты, закрепить с двух сторон.</li>
+                        <li>Не затягивать до упора — оставить зазор 1–2 мм для теплового удлинения.</li>
+                      </ul>
+                      <div className="mt-1 font-medium">Шаг крепления</div>
+                      <ul className="list-disc ml-5 space-y-1">
+                        <li>Прямые участки: не реже чем через 1,0 м.</li>
+                        <li>Изгибы: не далее 150 мм от начала и конца поворота.</li>
+                        <li>Возле арматуры и проходов через стены — обязательное дополнительное крепление.</li>
+                      </ul>
+                      <div className="mt-1 font-medium">Согласование с нормами</div>
+                      <ul className="list-disc ml-5 space-y-1">
+                        <li>Подбирать шаг и тип крепежа согласно проекту, действующим нормам и паспортам материалов.</li>
+                      </ul>
+                      <div className="mt-1 font-medium">Контроль качества</div>
+                      <ul className="list-disc ml-5 space-y-1">
+                        <li>Крепёж установлен ровно, без перекосов и люфта.</li>
+                        <li>Перфолента оцинкованная, без заусенцев.</li>
+                        <li>Между крепежом и изоляцией — защитная лента.</li>
+                        <li>Изоляция не повреждена, нет сжатия или заломов.</li>
+                        <li>Шаг и тип крепления соответствуют проекту и нормам.</li>
+                      </ul>
+                    </li>
+                  </ol>
+
+                  <div className="font-medium mt-2 mb-1">Индивидуально по радиатору (с учётом маршрута)</div>
+                  {allRadiators.length === 0 ? (
+                    <div className="text-gray-500">Нет радиаторов</div>
+                  ) : (
+                    <div className="space-y-2">
+                      {allRadiators.map((rad) => (
+                        <div key={rad.id} className="border rounded-lg p-2">
+                          <div className="text-sm font-medium mb-1">{rad.label} — маршрут: {ROUTE_TITLES[rad.route] || rad.route}</div>
+                          {(() => {
+                            const totalM = Number(rad.route_length_m || 0);
+                            if (!Number.isFinite(totalM) || totalM <= 0) return null;
+                            const perPiece = Math.round((totalM / 2) * 100) / 100;
+                            return (
+                              <div className="mb-1 text-xs text-gray-700">Заготовки: 2 шт × {perPiece} м (общая {totalM} м)</div>
+                            );
+                          })()}
+                          <ul className="list-disc ml-5 text-sm space-y-1">
+                            {rad.route === 'floor' && (
+                              <>
+                                <li>Крепление к основанию через клипсы/хомуты с шагом 1.0–1.2 м.</li>
+                                <li>Повороты и выходы к радиатору фиксировать дополнительно.</li>
+                              </>
+                            )}
+                            {rad.route === 'wall' && (
+                              <>
+                                <li>Клипсы/скобы по стене с шагом 0.8–1.0 м, проверять плоскость и вертикаль.</li>
+                                <li>Изоляцию не прорезать крепежом, применять промежуточные прокладки.</li>
+                              </>
+                            )}
+                            {rad.route === 'ceiling' && (
+                              <>
+                                <li>Подвесы/анкера с шагом 1.0–1.5 м, учесть провис и температурные деформации.</li>
+                                <li>Участки над проходами защитить от механических повреждений.</li>
+                              </>
+                            )}
+                            {rad.route === 'chase' && (
+                              <>
+                                <li>Штроба по разметке: ширина/глубина под изоляцию, края не скалывать.</li>
+                                <li>Уложить трубу в изоляции, проверить укладку, после испытаний заделать.</li>
+                              </>
+                            )}
+                          </ul>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div className="mt-2 text-xs text-red-600">Норма времени: {computePlannedHours({ route: 'floor', bottom_connection: 'straight' }, project).piping.toFixed(2)} ч/шт (зависит от маршрута и длины) • Инструменты: {RULES.instructions.tools.connect.join(', ')}</div>
                 </div>
                 <div className="flex flex-wrap gap-2">
@@ -962,8 +1469,7 @@ export default function App() {
               >
                 <div className="mb-2 text-sm">
                   <div className="flex items-center gap-2 mb-2">
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📹 Видео</a>
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📄 Инструкция</a>
+                    <button className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" onClick={() => setStep1InstructionOpen(true)}>📄 Инструкция</button>
                   </div>
                   <div className="mt-2 text-xs text-red-600">Норма времени: {RULES.norms.base_hours.connect.toFixed(2)} ч/шт • Инструменты: {RULES.instructions.tools.connect.join(', ')}</div>
                 </div>
@@ -992,8 +1498,7 @@ export default function App() {
               >
                 <div className="mb-2 text-sm">
                   <div className="flex items-center gap-2 mb-2">
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📹 Видео</a>
-                    <a className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" href="#" onClick={(e)=>e.preventDefault()}>📄 Инструкция</a>
+                    <button className="inline-flex items-center gap-1 rounded-full border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 hover:bg-gray-50" onClick={() => setStep1InstructionOpen(true)}>📄 Инструкция</button>
                   </div>
                   <div>Для фиксации можно добавить фото радиатора крупно и уровня.</div>
                   <div className="mt-2 text-xs text-red-600">Норма времени: {RULES.norms.base_hours.pressure.toFixed(2)} ч/шт • Инструменты: {RULES.instructions.tools.pressure.join(', ')}</div>
@@ -1044,6 +1549,33 @@ export default function App() {
                 <button type="submit" className="px-3 py-1.5 rounded-xl bg-gray-900 text-white">Добавить</button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {planDownloadOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center">
+          <div className="absolute inset-0 bg-black/40" onClick={() => setPlanDownloadOpen(false)} />
+          <div className="relative bg-white rounded-2xl shadow-xl w-full max-w-sm mx-4 p-4">
+            <div className="text-lg font-semibold mb-3">Скачать план</div>
+            <div className="space-y-2">
+              <button className="w-full px-3 py-2 rounded-lg bg-gray-900 text-white" onClick={() => { setPlanDownloadOpen(false); downloadPlanExcel('installer'); }}>Для монтажника</button>
+              <button className="w-full px-3 py-2 rounded-lg bg-blue-600 text-white" onClick={() => { setPlanDownloadOpen(false); downloadPlanExcel('customer'); }}>Для заказчика</button>
+              <button className="w-full px-3 py-2 rounded-lg bg-gray-200" onClick={() => setPlanDownloadOpen(false)}>Отмена</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {step1InstructionOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center">
+          <div className="absolute inset-0 bg-black/60" onClick={() => setStep1InstructionOpen(false)} />
+          <div className="relative bg-white rounded-2xl shadow-xl w-full max-w-3xl mx-4 p-3">
+            <div className="flex items-center mb-2">
+              <div className="font-semibold">Инструкция — Шаг 1</div>
+              <button className="ml-auto px-2 py-1 rounded-lg bg-gray-200" onClick={() => setStep1InstructionOpen(false)}>Закрыть</button>
+            </div>
+            <div className="max-h-[70vh] overflow-auto">
+              <img src={step1InstructionImg} alt="Инструкция — Шаг 1" className="w-full h-auto rounded" />
+            </div>
           </div>
         </div>
       )}
@@ -1207,6 +1739,8 @@ function AttrBadge({ label, value }) {
 }
 
 function WorkflowStep({ index, active, title, description, done, children }) {
+  const [expanded, setExpanded] = useState(!!active);
+  useEffect(() => { if (active) setExpanded(true); }, [active]);
   return (
     <div className={`border rounded-2xl p-3 ${active ? 'ring-2 ring-gray-900' : ''}`}>
       <div className="flex items-center gap-2 mb-1">
@@ -1214,9 +1748,21 @@ function WorkflowStep({ index, active, title, description, done, children }) {
         {done && <Chip className="bg-emerald-100 text-emerald-700">готово</Chip>}
         {!active && !done && <Chip className="bg-gray-100">ожидание</Chip>}
         {active && !done && <Chip className="bg-blue-100 text-blue-700">в работе</Chip>}
+        {!active && (
+          <button
+            className="ml-auto text-xs text-blue-600 hover:underline"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? 'Скрыть' : 'Показать'}
+          </button>
+        )}
       </div>
-      {description && <div className="text-sm text-gray-600 mb-2">{description}</div>}
-      {children}
+      {(active || expanded) && (
+        <>
+          {description && <div className="text-sm text-gray-600 mb-2">{description}</div>}
+          {children}
+        </>
+      )}
     </div>
   );
 }
